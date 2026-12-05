@@ -7,7 +7,7 @@ Data Structures Final - CSIS 153
 Data Structures:
 - Hash map: checks in patients by ID and creates new records.
 - Min-heap: places patients in the queue by urgency (1 = most critical, 5 = least critical).
-  
+
 Sorting Algorithm
 - Merge sort: orders patients with the same urgency by arrival time.
 """
@@ -27,11 +27,27 @@ class Patient:
                 f"(ID {self.id}, arrival #{self.arrival_time})")
 
 
+# stack for the undo history, the last action pushed is the first one popped
+class Stack:
+    def __init__(self):
+        self.items = []
+
+    def push(self, item):
+        self.items.append(item)   # new item goes on top
+
+    def pop(self):
+        return self.items.pop()   # take the top item off
+
+    def is_empty(self):
+        return len(self.items) == 0
+
+
 class EmergencyRoom:
     def __init__(self):
-        self.patients = {}   # hash map: patient ID for Patient record
-        self.heap = []       # min-heap ordered by urgency
-        self.clock = 0       # counts arrivals in order
+        self.patients = {}       # hash map: patient ID for Patient record
+        self.heap = []           # min-heap ordered by urgency
+        self.clock = 0           # counts arrivals in order
+        self.history = Stack()   # undo stack: most recent action on top
 
     # Check in process using a hash map
     def check_in(self, patient_id, name, urgency):
@@ -43,10 +59,16 @@ class EmergencyRoom:
             if patient.waiting:
                 return f"{patient.name} (ID {patient_id}) is already waiting."
             msg = f"Existing record found for {patient.name} (ID {patient_id})."
+            is_new = False
         else:
             patient = Patient(patient_id, name)
             self.patients[patient_id] = patient
             msg = f"New record created for {name} (ID {patient_id})."
+            is_new = True
+
+        # save what this check-in is about to change so it can be undone
+        self.history.push(("check_in", patient, is_new,
+                           patient.urgency, patient.arrival_time, self.clock))
 
         patient.urgency = urgency   # urgency is assigned by the nurse
         self.clock += 1
@@ -58,7 +80,31 @@ class EmergencyRoom:
     # Heap for placing patients in queue by urgency
     def heap_insert(self, patient):
         self.heap.append(patient)
-        i = len(self.heap) - 1
+        self.bubble_up(len(self.heap) - 1)
+
+    def heap_remove_top(self):
+        top = self.heap[0]
+        last = self.heap.pop()
+        if self.heap:
+            self.heap[0] = last
+            self.bubble_down(0)
+        return top
+
+    # Removes one patient from anywhere in the heap (used by undo).
+    # Finding them is a linear search, then the heap is fixed in O(log n).
+    def heap_remove(self, patient):
+        i = 0
+        while self.heap[i] is not patient:
+            i += 1
+        last = self.heap.pop()
+        if i < len(self.heap):
+            # fill the gap with the last patient, then move them up or down
+            # to wherever they belong
+            self.heap[i] = last
+            self.bubble_up(i)
+            self.bubble_down(i)
+
+    def bubble_up(self, i):
         # bubble up while this patient is more urgent than its parent
         while i > 0:
             parent = (i - 1) // 2
@@ -68,26 +114,20 @@ class EmergencyRoom:
             else:
                 break
 
-    def heap_remove_top(self):
-        top = self.heap[0]
-        last = self.heap.pop()
-        if self.heap:
-            self.heap[0] = last
-            i = 0
-            # bubble down while a child is more urgent
-            while True:
-                left = 2 * i + 1
-                right = 2 * i + 2
-                smallest = i
-                if left < len(self.heap) and self.heap[left].urgency < self.heap[smallest].urgency:
-                    smallest = left
-                if right < len(self.heap) and self.heap[right].urgency < self.heap[smallest].urgency:
-                    smallest = right
-                if smallest == i:
-                    break
-                self.heap[i], self.heap[smallest] = self.heap[smallest], self.heap[i]
-                i = smallest
-        return top
+    def bubble_down(self, i):
+        # bubble down while a child is more urgent
+        while True:
+            left = 2 * i + 1
+            right = 2 * i + 2
+            smallest = i
+            if left < len(self.heap) and self.heap[left].urgency < self.heap[smallest].urgency:
+                smallest = left
+            if right < len(self.heap) and self.heap[right].urgency < self.heap[smallest].urgency:
+                smallest = right
+            if smallest == i:
+                break
+            self.heap[i], self.heap[smallest] = self.heap[smallest], self.heap[i]
+            i = smallest
 
     # Merge sort for sorting based on urgency, then arrival time
     def merge_sort(self, patient_list):
@@ -134,10 +174,38 @@ class EmergencyRoom:
             self.heap_insert(patient)
 
         next_patient.waiting = False
+        self.history.push(("call", next_patient))   # save so the call can be undone
         return next_patient
 
     def get_ordered_queue(self):
         return self.merge_sort(list(self.heap))   # sorted copy of the heap
+
+    # Undo the most recent check-in or call by popping it off the stack
+    def undo(self):
+        if self.history.is_empty():
+            return "Nothing to undo."
+
+        action = self.history.pop()
+
+        if action[0] == "check_in":
+            _, patient, is_new, old_urgency, old_arrival, old_clock = action
+            self.heap_remove(patient)   # take them back out of the queue
+            self.clock = old_clock
+            if is_new:
+                del self.patients[patient.id]   # remove the record that was just made
+            else:
+                # put the existing record back the way it was before this check-in
+                patient.urgency = old_urgency
+                patient.arrival_time = old_arrival
+                patient.waiting = False
+            return f"Undid check-in for {patient.name} (ID {patient.id})."
+
+        # otherwise the last action was a call, so put that patient back in line
+        # with their original urgency and arrival number
+        _, patient = action
+        patient.waiting = True
+        self.heap_insert(patient)
+        return f"Undid call: {patient.name} is back on the waiting list."
 
 
 # GUI setup
@@ -191,6 +259,11 @@ class ERApp:
         bottom = ttk.Frame(root, padding=10)
         bottom.pack(fill="x")
         ttk.Button(bottom, text="Call next patient", command=self.call_next).pack(side="left")
+        # undo button starts greyed out because nothing has happened yet
+        self.undo_button = ttk.Button(bottom, text="Undo", command=self.undo)
+        self.undo_button.pack(side="left", padx=(5, 0))
+        self.undo_button.state(["disabled"])
+        root.bind("<Control-z>", lambda event: self.undo())   # Ctrl+Z also undoes
         self.status = ttk.Label(bottom, text="Ready.")
         self.status.pack(side="left", padx=15)
 
@@ -226,12 +299,23 @@ class ERApp:
                                 f"ID {patient.id}, urgency {patient.urgency}")
         self.refresh_table()
 
+    def undo(self):
+        message = self.er.undo()
+        self.status.config(text=message)
+        self.refresh_table()
+
     def refresh_table(self):
         for row in self.table.get_children():
             self.table.delete(row)
         for pos, p in enumerate(self.er.get_ordered_queue(), start=1):
             self.table.insert("", tk.END,
                               values=(pos, p.urgency, p.name, p.id, p.arrival_time))
+
+        # undo button is only clickable when the stack has something on it
+        if self.er.history.is_empty():
+            self.undo_button.state(["disabled"])
+        else:
+            self.undo_button.state(["!disabled"])
 
 
 if __name__ == "__main__":
